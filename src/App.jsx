@@ -180,6 +180,40 @@ function parsePoints(text) {
   return slides;
 }
 
+// slides -> editable text: reference, Telugu, English, each separated by an empty line
+function slidesToText(slides) {
+  return slides
+    .map((s) => `${s.label}\n\n${s.telugu}\n\n${s.english}`)
+    .join("\n\n");
+}
+
+// edited text -> slides (blocks of three: reference, Telugu, English)
+function parseVerseText(text) {
+  const blocks = text
+    .replace(/\r/g, "")
+    .split(/\n\s*\n/)
+    .map((b) => b.trim().replace(/\s*\n\s*/g, " "))
+    .filter(Boolean);
+
+  if (!blocks.length) throw new Error("There are no verses to generate.");
+  if (blocks.length % 3 !== 0) {
+    throw new Error(
+      "Each verse needs three parts: the reference, the Telugu verse and the English verse, with an empty line between them. One of them is missing."
+    );
+  }
+
+  const slides = [];
+  for (let i = 0; i < blocks.length; i += 3) {
+    slides.push({
+      type: "verse",
+      label: blocks[i],
+      telugu: blocks[i + 1],
+      english: blocks[i + 2],
+    });
+  }
+  return slides;
+}
+
 function getVerse(bible, ref) {
   const t = bible?.[ref.book]?.[ref.chapter - 1]?.[ref.verse - 1];
   return typeof t === "string" ? t.trim() : null;
@@ -449,6 +483,10 @@ export default function App() {
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const urlRef = useRef(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalText, setModalText] = useState("");
+  const [modalError, setModalError] = useState("");
+  const [loadingVerses, setLoadingVerses] = useState(false);
 
   // Load fonts used by the canvas
   useEffect(() => {
@@ -468,15 +506,17 @@ export default function App() {
     []
   );
 
-  const handleGenerate = async () => {
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e) => e.key === "Escape" && setModalOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modalOpen]);
+
+  // Renders the video from a ready list of slides (verse or point)
+  const renderVideo = async (slides) => {
     setError("");
     setInfo("");
-
-    if (typeof VideoEncoder === "undefined") {
-      setError("This browser has no WebCodecs support. Open the app in Chrome or Edge.");
-      return;
-    }
-
     setBusy(true);
     setProgress(0);
     if (urlRef.current) {
@@ -486,41 +526,7 @@ export default function App() {
     setVideoUrl(null);
 
     try {
-      // 1. Build the slide list for the current mode
-      let slides;
-
-      if (mode === "point") {
-        slides = parsePoints(pointInput);
-      } else {
-        const rawLines = verseInput.split("\n").map((l) => l.trim()).filter(Boolean);
-        if (!rawLines.length) throw new Error("Enter at least one reference, one per line.");
-
-        const refs = [];
-        for (const l of rawLines) {
-          const parsed = parseReference(l);
-          if (!parsed) {
-            throw new Error(`Could not read "${l}". Use a format like John 3:16 or Romans 1:1-3.`);
-          }
-          refs.push(...parsed);
-        }
-
-        setInfo("Loading verses…");
-        const [enMod, teMod] = await Promise.all([
-          import("./data/New-Living-Translation-NLT.json"),
-          import("./data/telugu_bible_new.json"),
-        ]);
-
-        slides = refs.map((r) => {
-          const english = getVerse(enMod.default, r);
-          const telugu = getVerse(teMod.default, r);
-          if (!english || !telugu) {
-            throw new Error(`"${r.label}" was not found in the Bible files.`);
-          }
-          return { type: "verse", label: r.label, english, telugu };
-        });
-      }
-
-      // 2. Fonts + canvas
+      // Fonts + canvas
       setInfo("Preparing fonts…");
       await Promise.all([
         document.fonts.load(`400 40px ${TE_FONT}`, "తెలుగు"),
@@ -539,7 +545,7 @@ export default function App() {
           : { type: "verse", lines: buildLayout(ctx, s) }
       );
 
-      // 3. Encode 1920x1080 @ 60fps H.264 into an MP4
+      // Encode 1920x1080 @ 60fps H.264 into an MP4
       const muxer = new Muxer({
         target: new ArrayBufferTarget(),
         video: { codec: "avc", width: W, height: H },
@@ -592,7 +598,7 @@ export default function App() {
       if (encoderError) throw encoderError;
       muxer.finalize();
 
-      // 4. Preview
+      // Preview
       const blob = new Blob([muxer.target.buffer], { type: "video/mp4" });
       const url = URL.createObjectURL(blob);
       urlRef.current = url;
@@ -608,6 +614,80 @@ export default function App() {
       setInfo("");
     } finally {
       setBusy(false);
+    }
+  };
+
+  // The main Generate button
+  const handleGenerate = async () => {
+    setError("");
+    setInfo("");
+
+    if (typeof VideoEncoder === "undefined") {
+      setError("This browser has no WebCodecs support. Open the app in Chrome or Edge.");
+      return;
+    }
+
+    // Point mode: generate straight away
+    if (mode === "point") {
+      let slides;
+      try {
+        slides = parsePoints(pointInput);
+      } catch (e) {
+        setError(e.message);
+        return;
+      }
+      renderVideo(slides);
+      return;
+    }
+
+    // Verse mode: load the verses and open the verification modal
+    setLoadingVerses(true);
+    try {
+      const rawLines = verseInput.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (!rawLines.length) throw new Error("Enter at least one reference, one per line.");
+
+      const refs = [];
+      for (const l of rawLines) {
+        const parsed = parseReference(l);
+        if (!parsed) {
+          throw new Error(`Could not read "${l}". Use a format like John 3:16 or Romans 1:1-3.`);
+        }
+        refs.push(...parsed);
+      }
+
+      const [enMod, teMod] = await Promise.all([
+        import("./data/New-Living-Translation-NLT.json"),
+        import("./data/telugu_bible_new.json"),
+      ]);
+
+      const slides = refs.map((r) => {
+        const english = getVerse(enMod.default, r);
+        const telugu = getVerse(teMod.default, r);
+        if (!english || !telugu) {
+          throw new Error(`"${r.label}" was not found in the Bible files.`);
+        }
+        return { type: "verse", label: r.label, english, telugu };
+      });
+
+      setModalText(slidesToText(slides));
+      setModalError("");
+      setModalOpen(true);
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || "Could not load the verses.");
+    } finally {
+      setLoadingVerses(false);
+    }
+  };
+
+  // Generate button inside the modal: parse the (edited) text and render
+  const handleModalGenerate = () => {
+    try {
+      const slides = parseVerseText(modalText);
+      setModalOpen(false);
+      renderVideo(slides);
+    } catch (e) {
+      setModalError(e.message);
     }
   };
 
@@ -688,10 +768,10 @@ export default function App() {
           <div className="mt-4 flex gap-3">
             <button
               onClick={handleGenerate}
-              disabled={busy}
+              disabled={busy || loadingVerses}
               className="flex-1 rounded-lg bg-blue-600 px-4 py-2.5 font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {busy ? "Generating…" : "Generate"}
+              {busy ? "Generating…" : loadingVerses ? "Loading verses…" : "Generate"}
             </button>
             <button
               onClick={handleDownload}
@@ -739,6 +819,60 @@ export default function App() {
           )}
         </section>
       </div>
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          onClick={() => setModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="verify-title"
+            className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl bg-white p-6 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="verify-title" className="text-xl font-semibold">
+              Verification of the Verses
+            </h2>
+            <p className="mt-1 text-sm text-slate-500">
+              Edit anything that needs fixing. Each verse is three parts (reference,
+              Telugu, English) with an empty line between every part.
+            </p>
+
+            <textarea
+              value={modalText}
+              onChange={(e) => {
+                setModalText(e.target.value);
+                setModalError("");
+              }}
+              spellCheck={false}
+              autoFocus
+              className="mt-4 min-h-96 flex-1 resize-y rounded-lg border border-slate-300 p-3 text-base leading-relaxed outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-200"
+            />
+
+            {modalError && (
+              <p className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+                {modalError}
+              </p>
+            )}
+
+            <div className="mt-4 flex justify-end gap-3">
+              <button
+                onClick={() => setModalOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-5 py-2.5 font-medium text-slate-800 transition hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleModalGenerate}
+                className="rounded-lg bg-blue-600 px-5 py-2.5 font-medium text-white transition hover:bg-blue-700"
+              >
+                Generate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
